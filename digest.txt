@@ -1,0 +1,1744 @@
+Directory structure:
+└── Day21-Track2-CI-CD-for-AI-Systems/
+    ├── README.md
+    ├── add_new_data.py
+    ├── generate_data.py
+    ├── params.yaml
+    ├── requirements.txt
+    ├── src/
+    │   ├── __init__.py
+    │   ├── serve.py
+    │   └── train.py
+    ├── tasks/
+    │   ├── buoc-1.md
+    │   ├── buoc-2.md
+    │   └── buoc-3.md
+    ├── tests/
+    │   ├── __init__.py
+    │   └── test_train.py
+    └── .github/
+        └── workflows/
+            └── mlops.yml
+
+================================================
+FILE: README.md
+================================================
+# Lab MLOps Thực Hành: Từ Thực Nghiệm Cục Bộ Đến Triển Khai Liên Tục
+
+Course: AIInAction - VinUni
+Buổi: Day 21 - CI/CD cho AI Systems
+
+
+---
+
+## Mục Tiêu Học Tập
+
+Sau khi hoàn thành lab này, bạn có khả năng:
+
+1. Thiết lập quá trình theo dõi thí nghiệm máy học bằng MLflow trên máy tính cá nhân.
+2. Quản lý và phiên bản hóa dữ liệu bằng DVC với cloud object storage (GCP / AWS / Azure) làm remote.
+3. Xây dựng pipeline CI/CD hoàn chỉnh trên GitHub Actions với ba giai đoạn: kiểm thử, huấn luyện, triển khai.
+4. Triển khai mô hình lên máy chủ ảo trên cloud (GCE / EC2 / Azure VM) dưới dạng REST API bằng FastAPI.
+5. Mô phỏng quy trình huấn luyện liên tục: bổ sung dữ liệu mới và kích hoạt pipeline hoàn toàn tự động.
+
+---
+
+## Tổng Quan Kiến Trúc
+
+Toàn bộ lab được triển khai theo ba bước liên tiếp, mỗi bước xây dựng trên kết quả của bước trước:
+
+```
+[Máy tính cá nhân]
+      |
+      |  git push
+      v
+[GitHub repository]
+      |
+      |  GitHub Actions kích hoạt tự động
+      v
+[Runner: Unit Test -> Train -> Eval (>= 0.70) -> Deploy]
+      |                                    |
+      |  dvc pull                          |  dvc push (model)
+      v                                    v
+[Cloud Object Storage]               [Cloud VM]
+  data/                                mlops-serve (FastAPI)
+  models/latest/                         POST /predict
+```
+
+Bước 1 chỉ chạy trên máy tính cá nhân. Bước 2 và Bước 3 sử dụng toàn bộ kiến trúc trên.
+
+---
+
+## Yêu Cầu Trước Khi Bắt Đầu
+
+Phần mềm cần cài đặt trên máy tính cá nhân:
+
+- Python 3.10 trở lên
+- Git và tài khoản GitHub (tạo một repo public mới, chưa có nội dung)
+- Tài khoản cloud (chọn một trong ba: GCP, AWS, hoặc Azure — gói miễn phí/trial đủ dùng cho lab này)
+- CLI của cloud provider đã chọn (xem hướng dẫn cài đặt chi tiết tại tasks/buoc-2.md)
+
+Kiểm tra cài đặt:
+
+```bash
+python --version     # Python 3.10.x trở lên
+git --version
+# Kiểm tra CLI của cloud provider đã chọn (một trong ba):
+gcloud --version     # GCP
+aws --version        # AWS
+az --version         # Azure
+```
+
+---
+
+## Tập Dữ Liệu
+
+Tập dữ liệu **Wine Quality** (UCI Machine Learning Repository) chứa thông tin hóa học của 6497 mẫu rượu vang đỏ và trắng Bồ Đào Nha. Nhiệm vụ là phân loại chất lượng rượu vang dựa trên các đặc trưng hóa học.
+
+Nguồn: https://archive.ics.uci.edu/dataset/186/wine+quality
+
+Đặc trưng đầu vào (12 cột):
+
+| Tên cột | Mô tả |
+|---|---|
+| fixed_acidity | Độ axit cố định |
+| volatile_acidity | Độ axit bay hơi |
+| citric_acid | Axit citric |
+| residual_sugar | Lượng đường còn lại |
+| chlorides | Nồng độ clorua |
+| free_sulfur_dioxide | SO2 tự do |
+| total_sulfur_dioxide | Tổng SO2 |
+| density | Mật độ |
+| pH | Độ pH |
+| sulphates | Sunphat |
+| alcohol | Nồng độ cồn |
+| wine_type | Loại rượu (0 = đỏ, 1 = trắng) |
+
+Nhãn dự đoán (cột `target`):
+
+| Giá trị | Ý nghĩa | Điểm chất lượng gốc |
+|---|---|---|
+| 0 | Chất lượng thấp | 3 - 5 |
+| 1 | Chất lượng trung bình | 6 |
+| 2 | Chất lượng cao | 7 - 9 |
+
+Phân chia dữ liệu:
+
+| File | Số mẫu | Mục đích |
+|---|---|---|
+| data/train_phase1.csv | 2998 | Huấn luyện ở Bước 1 và 2 |
+| data/eval.csv | 500 | Đánh giá mô hình (held-out set, không bao giờ dùng để huấn luyện) |
+| data/train_phase2.csv | 2998 | Dữ liệu mới bổ sung ở Bước 3 |
+
+Chạy script sau một lần duy nhất để tải và chia dữ liệu:
+
+```bash
+python generate_data.py
+```
+
+Kết quả mong đợi:
+
+```
+train_phase1.csv : 2998 mẫu
+eval.csv         :  500 mẫu
+train_phase2.csv : 2998 mẫu
+```
+
+---
+
+## Cấu Trúc Thư Mục
+
+Cấu trúc này là kết quả cuối cùng sau khi hoàn thành cả ba bước:
+
+```
+mlops-lab/
+├── .github/
+│   └── workflows/
+│       └── mlops.yml          <- Pipeline CI/CD (Bước 2)
+├── .dvc/
+│   └── config                 <- Cấu hình DVC remote (Bước 2)
+├── data/
+│   ├── train_phase1.csv.dvc   <- Con trỏ DVC (Bước 2)
+│   ├── eval.csv.dvc
+│   └── train_phase2.csv.dvc
+├── src/
+│   ├── __init__.py
+│   ├── train.py               <- Script huấn luyện (Bước 1)
+│   └── serve.py               <- API suy luận (Bước 2)
+├── tests/
+│   ├── __init__.py
+│   └── test_train.py          <- Unit test (Bước 2)
+├── generate_data.py           <- Script tạo dữ liệu (đã cung cấp)
+├── add_new_data.py            <- Script thêm dữ liệu mới (đã cung cấp)
+├── params.yaml                <- Siêu tham số mô hình
+├── requirements.txt           <- Thư viện Python
+└── .gitignore
+```
+
+---
+
+## Cài Đặt Môi Trường
+
+### Bước chuẩn bị (thực hiện một lần)
+
+```bash
+# 1. Clone hoặc khởi tạo repo của bạn
+git clone <URL_REPO_CUA_BAN>
+cd mlops-lab
+
+# 2. Tạo và kích hoạt môi trường ảo
+python -m venv .venv
+source .venv/bin/activate       # Linux / macOS
+# .venv\Scripts\activate        # Windows
+
+# 3. Cài đặt thư viện
+pip install -r requirements.txt
+
+# 4. Tải dữ liệu
+python generate_data.py
+```
+
+### `.gitignore`
+
+```
+mlflow.db
+mlartifacts/
+models/
+outputs/
+data/train_phase1.csv
+data/eval.csv
+data/train_phase2.csv
+sa-key.json
+.env
+.venv/
+__pycache__/
+```
+
+### `requirements.txt`
+
+```
+mlflow==2.13.0
+scikit-learn==1.4.2
+pandas==2.2.2
+# DVC extra theo provider: [gs]=GCP, [s3]=AWS, [azure]=Azure
+dvc[gs]==3.50.1
+pathspec==0.11.2
+pytest==8.2.0
+fastapi==0.111.0
+uvicorn==0.29.0
+joblib==1.4.2
+# Cloud SDK theo provider: google-cloud-storage (GCP), boto3 (AWS), azure-storage-blob (Azure)
+google-cloud-storage==2.16.0
+pyyaml==6.0.1
+```
+
+---
+
+## Hướng Dẫn Lab
+
+| Bước | Nội dung | File hướng dẫn |
+|---|---|---|
+| 1 | Thực nghiệm cục bộ và theo dõi bằng MLflow | tasks/buoc-1.md |
+| 2 | Pipeline CI/CD tự động với GitHub Actions và DVC | tasks/buoc-2.md |
+| 3 | Huấn luyện liên tục khi có dữ liệu mới | tasks/buoc-3.md |
+
+Bắt đầu từ [Bước 1](tasks/buoc-1.md).
+
+---
+
+## Rubric Chấm Điểm
+
+### Tiêu chí chính (80 điểm)
+
+| Hạng mục | Tiêu chí đánh giá | Điểm tối đa |
+|---|---|---|
+| Bước 1 - MLflow tracking | MLflow UI hiển thị ít nhất 3 lần chạy với các siêu tham số khác nhau | 12 |
+| Bước 1 - Độ đo | Mỗi lần chạy ghi nhận đủ cả `accuracy` và `f1_score` | 8 |
+| Bước 1 - Phân tích | Xác định và giải thích bộ siêu tham số tốt nhất | 4 |
+| Bước 2 - DVC | Remote đã cấu hình, `dvc push` thành công, dữ liệu hiển thị trên cloud storage | 12 |
+| Bước 2 - CI/CD | Cả ba GitHub Actions jobs (Test, Train, Deploy) đều qua (màu xanh) | 16 |
+| Bước 2 - Eval gate | Deploy job tự động bị chặn khi accuracy dưới ngưỡng 0.70 | 4 |
+| Bước 2 - Serving | VM trả về kết quả đúng tại endpoint POST /predict | 12 |
+| Bước 3 - Tự động hóa | Một commit dữ liệu mới kích hoạt toàn bộ pipeline không cần tác động thủ công | 12 |
+| Tổng | | 80 |
+
+### Thang điểm chi tiết
+
+| Khoảng điểm | Nhận xét |
+|---|---|
+| 90 - 100 | Xuất sắc. Toàn bộ pipeline hoạt động chính xác, đầy đủ bằng chứng và có điểm bonus. |
+| 72 - 89 | Tốt. Hoàn thành toàn bộ tiêu chí chính, có thể còn thiếu một phần bằng chứng. |
+| 56 - 71 | Đạt yêu cầu tối thiểu. Hoàn thành được các bước chính nhưng còn lỗi hoặc thiếu bước. |
+| Dưới 56 | Chưa đạt. Nhiều phần chưa được thực hiện hoặc không hoạt động. |
+
+### Hướng dẫn nộp bài
+
+Nộp các hạng mục sau:
+
+1. URL repo GitHub công khai chứa toàn bộ code và cấu hình.
+2. Chuỗi chụp màn hình theo thứ tự:
+   - MLflow UI hiển thị ít nhất 3 thí nghiệm.
+   - GitHub Actions tab hiển thị cả ba jobs màu xanh (Bước 2 và Bước 3).
+   - Kết quả của lệnh `curl http://VM_IP:8000/health` và `curl http://VM_IP:8000/predict`.
+   - Cloud Storage Console hiển thị các file dữ liệu và model đã được push lên.
+3. File báo cáo ngắn (không quá 1 trang A4) ghi lại:
+   - Bộ siêu tham số đã chọn và lý do (kết quả Bước 1).
+   - Bất kỳ khó khăn nào gặp phải và cách giải quyết.
+
+---
+
+## Thách Thức Nâng Cao (Bonus)
+
+Các thách thức dưới đây không bắt buộc. Hoàn thành đủ cả 5 thách thức sẽ được cộng tối đa 20 điểm, nâng tổng điểm lên 100.
+
+### Bonus 1: Tracking MLflow Từ Xa Với DagsHub (4 điểm)
+
+Thay vì lưu MLflow vào file cục bộ (`sqlite:///mlflow.db`), kết nối đến server MLflow miễn phí trên DagsHub:
+
+- Tạo tài khoản tại https://dagshub.com và kết nối repo GitHub của bạn.
+- Thêm các biến môi trường MLflow vào GitHub Secrets.
+- Cập nhật `mlops.yml` để sử dụng tracking server của DagsHub thay vì file cục bộ.
+
+Kết quả: Mỗi lần chạy trong GitHub Actions sẽ được ghi lên DagsHub, có thể xem từ bất cứ đâu.
+
+### Bonus 2: Thí Nghiệm Với Nhiều Thuật Toán (4 điểm)
+
+Mở rộng `src/train.py` để hỗ trợ nhiều thuật toán ngoài RandomForest:
+
+- Thêm tham số `model_type` vào `params.yaml` (ví dụ: `random_forest`, `gradient_boosting`, `logistic_regression`).
+- Viết logic chọn thuật toán tương ứng với giá trị của tham số đó.
+- Chạy thí nghiệm với ít nhất 2 thuật toán khác nhau và so sánh trên MLflow UI.
+
+### Bonus 3: Báo Cáo Hiệu Suất Tự Động (4 điểm)
+
+Thêm một bước trong `mlops.yml` để tự động tạo báo cáo hiệu suất sau mỗi lần huấn luyện:
+
+- Tính toán confusion matrix và in ra ở dạng văn bản (không cần ảnh).
+- Tính thêm `precision` và `recall` cho từng lớp (0, 1, 2) và ghi vào `outputs/report.txt`.
+- Dùng `actions/upload-artifact` để lưu file này cùng với `metrics.json`.
+
+### Bonus 4: Hoàn Trả Về Phiên Bản Trước (4 điểm)
+
+Xây dựng cơ chế an toàn: nếu model mới có accuracy thấp hơn model hiện tại đang chạy, pipeline tự động hủy deploy:
+
+- Trước khi deploy, tải `outputs/metrics.json` của lần chạy trước từ cloud storage (nếu có).
+- So sánh accuracy mới với accuracy cũ.
+- Chỉ deploy khi accuracy mới cao hơn hoặc bằng accuracy cũ.
+- Ghi lại kết quả so sánh vào log của pipeline.
+
+### Bonus 5: Cảnh Báo Lệch Lạc Dữ Liệu (4 điểm)
+
+Thêm bước kiểm tra phân phối dữ liệu trước khi huấn luyện:
+
+- Tính phân phối nhãn (tỷ lệ mẫu của từng lớp 0, 1, 2) trong tập huấn luyện.
+- Nếu bất kỳ lớp nào chiếm ít hơn 10% tổng mẫu, in cảnh báo rõ ràng vào log.
+- Ghi tỷ lệ phân phối nhãn vào `outputs/metrics.json` bên cạnh accuracy và f1_score.
+
+---
+
+## Xử Lý Sự Cố Thường Gặp
+
+Xem phần xử lý sự cố chi tiết trong từng file hướng dẫn:
+
+- Lỗi DVC authentication: tasks/buoc-2.md
+- Lỗi GitHub Actions dvc pull: tasks/buoc-2.md
+- Pipeline Bước 3 không được kích hoạt: tasks/buoc-3.md
+- Service trên VM không khởi động: tasks/buoc-2.md
+
+---
+
+Bắt đầu: [Bước 1 - Thực nghiệm cục bộ](tasks/buoc-1.md)
+
+
+
+================================================
+FILE: add_new_data.py
+================================================
+import pandas as pd
+
+df_train = pd.read_csv("data/train_phase1.csv")
+df_new   = pd.read_csv("data/train_phase2.csv")
+
+original_size = len(df_train)
+df_updated = pd.concat([df_train, df_new], ignore_index=True)
+df_updated.to_csv("data/train_phase1.csv", index=False)
+
+print(f"Cap nhat du lieu: {original_size} -> {len(df_updated)} mau")
+
+
+
+================================================
+FILE: generate_data.py
+================================================
+import pandas as pd
+import os
+
+RED_URL   = "https://archive.ics.uci.edu/ml/machine-learning-databases/wine-quality/winequality-red.csv"
+WHITE_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/wine-quality/winequality-white.csv"
+
+df_red   = pd.read_csv(RED_URL,   sep=";")
+df_white = pd.read_csv(WHITE_URL, sep=";")
+
+df_red["wine_type"]   = 0
+df_white["wine_type"] = 1
+
+df = pd.concat([df_red, df_white], ignore_index=True)
+df = df.sample(frac=1, random_state=42).reset_index(drop=True)
+
+
+def quality_to_class(q):
+    if q <= 5:
+        return 0
+    elif q == 6:
+        return 1
+    else:
+        return 2
+
+
+df["target"] = df["quality"].apply(quality_to_class)
+df = df.drop(columns=["quality"])
+
+os.makedirs("data", exist_ok=True)
+
+n_eval = 500
+n_half = (len(df) - n_eval) // 2
+
+eval_df      = df.iloc[:n_eval]
+train_phase1 = df.iloc[n_eval : n_eval + n_half]
+train_phase2 = df.iloc[n_eval + n_half : n_eval + 2 * n_half]
+
+train_phase1.to_csv("data/train_phase1.csv", index=False)
+eval_df.to_csv("data/eval.csv",             index=False)
+train_phase2.to_csv("data/train_phase2.csv", index=False)
+
+print(f"train_phase1.csv : {len(train_phase1)} mau")
+print(f"eval.csv         : {len(eval_df)} mau")
+print(f"train_phase2.csv : {len(train_phase2)} mau")
+
+
+
+================================================
+FILE: params.yaml
+================================================
+# Sieu tham so cho mo hinh RandomForestClassifier
+# Thay doi cac gia tri nay giua cac lan chay de thi nghiem (Buoc 1)
+n_estimators: 100
+max_depth: 5
+min_samples_split: 2
+
+
+
+================================================
+FILE: requirements.txt
+================================================
+mlflow==2.13.0
+scikit-learn==1.4.2
+pandas==2.2.2
+dvc[gs]==3.50.1
+pathspec==0.11.2
+pytest==8.2.0
+fastapi==0.111.0
+uvicorn==0.29.0
+joblib==1.4.2
+google-cloud-storage==2.16.0
+pyyaml==6.0.1
+
+
+
+================================================
+FILE: src/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: src/serve.py
+================================================
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from google.cloud import storage
+import joblib
+import os
+
+app = FastAPI()
+
+GCS_BUCKET = os.environ["GCS_BUCKET"]
+GCS_MODEL_KEY = "models/latest/model.pkl"
+MODEL_PATH = os.path.expanduser("~/models/model.pkl")
+
+
+def download_model():
+    """
+    Tai file model.pkl tu GCS ve may khi server khoi dong.
+
+    Ham nay duoc goi mot lan khi module duoc import. Su dung
+    GOOGLE_APPLICATION_CREDENTIALS de xac thuc (duoc dat trong systemd service).
+    """
+    # TODO 1: Tao storage.Client()
+    # client = storage.Client()
+
+    # TODO 2: Lay bucket va blob tuong ung
+    # bucket = client.bucket(GCS_BUCKET)
+    # blob   = bucket.blob(GCS_MODEL_KEY)
+
+    # TODO 3: Tai file model xuong may
+    # blob.download_to_filename(MODEL_PATH)
+
+    # TODO 4: In thong bao thanh cong
+    # print("Model da duoc tai xuong tu GCS.")
+
+    pass  # xoa dong nay sau khi hoan thanh tat ca TODO ben tren
+
+
+download_model()
+model = joblib.load(MODEL_PATH)
+
+
+class PredictRequest(BaseModel):
+    features: list[float]
+
+
+@app.get("/health")
+def health():
+    """
+    Endpoint kiem tra suc khoe server.
+    GitHub Actions goi endpoint nay sau khi deploy de xac nhan server dang chay.
+
+    Tra ve: {"status": "ok"}
+    """
+    # TODO 5: Tra ve dict {"status": "ok"}
+    pass  # xoa dong nay sau khi hoan thanh
+
+
+@app.post("/predict")
+def predict(req: PredictRequest):
+    """
+    Endpoint suy luan chinh.
+
+    Dau vao : JSON {"features": [f1, f2, ..., f12]}
+    Dau ra  : JSON {"prediction": <0|1|2>, "label": <"thap"|"trung_binh"|"cao">}
+
+    Thu tu 12 dac trung (khop voi thu tu trong FEATURE_NAMES cua test):
+        fixed_acidity, volatile_acidity, citric_acid, residual_sugar,
+        chlorides, free_sulfur_dioxide, total_sulfur_dioxide, density,
+        pH, sulphates, alcohol, wine_type
+    """
+    # TODO 6: Kiem tra so luong dac trung.
+    # Neu len(req.features) != 12, raise HTTPException(status_code=400, ...)
+
+    # TODO 7: Goi model.predict([req.features]) de lay ket qua du doan.
+    # pred = model.predict(...)
+
+    # TODO 8: Tra ve dict chua "prediction" (int) va "label" (string).
+    # Nhan tuong ung: 0 -> "thap", 1 -> "trung_binh", 2 -> "cao"
+    # return {"prediction": ..., "label": ...}
+
+    pass  # xoa dong nay sau khi hoan thanh tat ca TODO ben tren
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+
+
+================================================
+FILE: src/train.py
+================================================
+import mlflow
+import mlflow.sklearn
+import pandas as pd
+import yaml
+import json
+import joblib
+import os
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, f1_score
+
+EVAL_THRESHOLD = 0.70
+
+
+def train(
+    params: dict,
+    data_path: str = "data/train_phase1.csv",
+    eval_path: str = "data/eval.csv",
+) -> float:
+    """
+    Huan luyen mo hinh va ghi nhan ket qua vao MLflow.
+
+    Tham so:
+        params     : dict chua cac sieu tham so cho RandomForestClassifier.
+        data_path  : duong dan den file du lieu huan luyen.
+        eval_path  : duong dan den file du lieu danh gia.
+
+    Tra ve:
+        accuracy (float): do chinh xac tren tap danh gia.
+    """
+
+    # TODO 1: Doc du lieu huan luyen va danh gia
+    # df_train = ...
+    # df_eval  = ...
+
+    # TODO 2: Tach dac trung (X) va nhan (y)
+    # X_train = df_train.drop(columns=["target"])
+    # y_train = ...
+    # X_eval  = ...
+    # y_eval  = ...
+
+    with mlflow.start_run():
+
+        # TODO 3: Ghi nhan cac sieu tham so
+        # mlflow.log_params(...)
+
+        # TODO 4: Khoi tao va huan luyen RandomForestClassifier
+        # Goi y: su dung random_state=42 de dam bao tinh tai tao
+        # model = RandomForestClassifier(...)
+        # model.fit(...)
+
+        # TODO 5: Du doan tren tap danh gia va tinh chi so
+        # preds = ...
+        # acc   = accuracy_score(...)
+        # f1    = f1_score(..., average="weighted")
+
+        # TODO 6: Ghi nhan chi so vao MLflow
+        # mlflow.log_metric("accuracy", ...)
+        # mlflow.log_metric("f1_score", ...)
+        # mlflow.sklearn.log_model(model, "model")
+
+        # TODO 7: In ket qua ra man hinh
+        # print(f"Accuracy: {acc:.4f} | F1: {f1:.4f}")
+
+        # TODO 8: Luu metrics ra file outputs/metrics.json
+        # File nay duoc doc boi GitHub Actions o Buoc 2
+        # os.makedirs("outputs", exist_ok=True)
+        # with open("outputs/metrics.json", "w") as f:
+        #     json.dump({"accuracy": acc, "f1_score": f1}, f)
+
+        # TODO 9: Luu mo hinh ra file models/model.pkl
+        # File nay duoc upload len GCS o Buoc 2
+        # os.makedirs("models", exist_ok=True)
+        # joblib.dump(model, "models/model.pkl")
+
+        pass  # xoa dong nay sau khi hoan thanh tat ca TODO ben tren
+
+    # TODO 10: Tra ve acc
+    # return acc
+
+
+if __name__ == "__main__":
+    with open("params.yaml") as f:
+        params = yaml.safe_load(f)
+    train(params)
+
+
+
+================================================
+FILE: tasks/buoc-1.md
+================================================
+[Binary file]
+
+
+================================================
+FILE: tasks/buoc-2.md
+================================================
+# Bước 2 - Pipeline CI/CD Tự Động
+
+Mục tiêu: Mỗi khi bạn push code hoặc thay đổi dữ liệu, GitHub Actions tự động huấn luyện mô hình, kiểm tra accuracy có đạt ngưỡng >= 0.70 không, và triển khai lên VM nếu đạt yêu cầu.
+
+Thời gian ước tính: 4-5 giờ
+
+---
+
+## Lựa Chọn Cloud Provider
+
+Bạn có thể sử dụng **một trong ba** cloud provider sau. Các hướng dẫn trong file này lấy **GCP làm ví dụ mặc định**. Nếu dùng AWS hoặc Azure, ánh xạ theo bảng dưới đây:
+
+| Khái niệm | GCP | AWS | Azure |
+|---|---|---|---|
+| Object Storage | Google Cloud Storage (GCS) | Amazon S3 | Azure Blob Storage |
+| VM | Compute Engine (GCE) | EC2 | Azure Virtual Machine |
+| CLI | `gcloud` / `gsutil` | `aws` | `az` |
+| DVC storage extra | `dvc[gs]` | `dvc[s3]` | `dvc[azure]` |
+| Cloud SDK Python | `google-cloud-storage` | `boto3` | `azure-storage-blob` |
+| Credentials | Service Account JSON | Access Key / IAM Role | Service Principal / Connection String |
+
+---
+
+## 2.1 Tạo Cloud Storage Bucket
+
+Tên bucket phải là duy nhất trên toàn bộ hệ thống của provider đã chọn. Ví dụ dưới đây dùng GCP — thay bằng lệnh tương đương nếu dùng AWS (`aws s3 mb s3://$BUCKET`) hoặc Azure (`az storage container create --name $CONTAINER`).
+
+Thay thế `<YOUR_PROJECT>` và `<BUCKET_NAME>` bằng giá trị của bạn.
+
+```bash
+export PROJECT=<YOUR_PROJECT>
+export BUCKET=<BUCKET_NAME>
+
+gsutil mb -p $PROJECT -l us-central1 gs://$BUCKET
+```
+
+Kích hoạt Cloud Storage API (chỉ cần làm một lần):
+
+```bash
+gcloud services enable storage.googleapis.com --project $PROJECT
+```
+
+---
+
+## 2.2 Tạo Cloud Credentials
+
+Mỗi provider có cơ chế xác thực riêng: GCP dùng Service Account JSON, AWS dùng IAM User Access Key hoặc IAM Role, Azure dùng Service Principal hoặc Connection String. Ví dụ dưới đây dùng GCP.
+
+Service account này là danh tính duy nhất được phép truy cập bucket. Nguyên tắc quyền tối thiểu: chỉ cấp quyền cần thiết, trên đúng phạm vi cần thiết.
+
+| Role | Sử dụng | Lý do |
+|---|---|---|
+| roles/storage.objectAdmin | Nên dùng | Cho phép đọc, ghi, xóa object bên trong bucket. DVC cần quyền này. |
+| roles/storage.admin | Không dùng | Cho phép xóa cả bucket, vi phạm nguyên tắc quyền tối thiểu. |
+
+```bash
+# Tạo service account
+gcloud iam service-accounts create mlops-lab-sa \
+  --display-name "MLOps Lab SA" \
+  --project $PROJECT
+
+# Cấp quyền objectAdmin chỉ trên bucket của bạn (không phải toàn bộ project)
+gsutil iam ch \
+  serviceAccount:mlops-lab-sa@$PROJECT.iam.gserviceaccount.com:roles/storage.objectAdmin \
+  gs://$BUCKET
+
+# Xuất file key JSON
+gcloud iam service-accounts keys create sa-key.json \
+  --iam-account mlops-lab-sa@$PROJECT.iam.gserviceaccount.com
+```
+
+Lưu ý: `sa-key.json` tuyệt đối không được commit vào git. File này đã có trong `.gitignore`.
+
+---
+
+## 2.3 Cài Đặt DVC Với Cloud Storage Remote
+
+```bash
+dvc init
+
+# Trỏ DVC đến cloud storage (chọn một dòng theo provider):
+# GCP:   dvc remote add -d myremote gs://$BUCKET/dvc
+# AWS:   dvc remote add -d myremote s3://$BUCKET/dvc
+# Azure: dvc remote add -d myremote azure://mycontainer/dvc
+dvc remote add -d myremote gs://$BUCKET/dvc   # thay URL theo provider
+
+# Cấu hình credentials:
+# GCP: thêm đường dẫn service account key
+dvc remote modify myremote credentialpath sa-key.json
+# AWS: tự đọc ~/.aws/credentials hoặc biến môi trường AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+# Azure: dvc remote modify myremote connection_string "<YOUR_CONNECTION_STRING>"
+
+# Theo dõi các file dữ liệu bằng DVC
+dvc add data/train_phase1.csv
+dvc add data/eval.csv
+dvc add data/train_phase2.csv
+
+# Commit các file con trỏ DVC vào git (KHÔNG phải file CSV)
+git add data/train_phase1.csv.dvc data/eval.csv.dvc data/train_phase2.csv.dvc \
+        .gitignore .dvc/config
+git commit -m "feat: track datasets with DVC"
+
+# Đẩy các file CSV lên GCS
+dvc push
+```
+
+Xác nhận trên Cloud Storage Console rằng các file dữ liệu đã xuất hiện dưới prefix `dvc/` trong bucket.
+
+---
+
+## 2.4 Tạo VM Trên Cloud
+
+Ví dụ dưới đây dùng GCE (GCP). Tương đương: AWS EC2 (`aws ec2 run-instances ...`) hoặc Azure VM (`az vm create ...`). Sau khi tạo, lấy IP công khai để dùng cho GitHub Secrets.
+
+```bash
+gcloud compute instances create mlops-serve \
+  --zone=us-central1-a \
+  --machine-type=e2-small \
+  --image-family=ubuntu-2204-lts \
+  --image-project=ubuntu-os-cloud \
+  --tags=mlops-serve \
+  --project $PROJECT
+
+# Mở cổng 8000 cho inference API
+gcloud compute firewall-rules create allow-mlops-serve \
+  --allow=tcp:8000 \
+  --target-tags=mlops-serve \
+  --project $PROJECT
+
+# Lấy IP công khai của VM (lưu lại, cần dùng cho GitHub Secrets)
+gcloud compute instances describe mlops-serve \
+  --zone=us-central1-a \
+  --format='get(networkInterfaces[0].accessConfigs[0].natIP)'
+```
+
+---
+
+## 2.5 Cấu Hình VM (Thực Hiện Một Lần, Thủ Công)
+
+SSH vào VM:
+
+```bash
+gcloud compute ssh mlops-serve --zone=us-central1-a
+```
+
+Bên trong VM, cài đặt các thư viện cần thiết:
+
+```bash
+sudo apt update && sudo apt install -y python3-pip
+pip3 install fastapi uvicorn scikit-learn joblib google-cloud-storage
+
+mkdir -p ~/models ~/src
+```
+
+Thoát khỏi VM, sau đó copy file key lên VM:
+
+```bash
+gcloud compute scp sa-key.json mlops-serve:~/sa-key.json \
+  --zone=us-central1-a
+```
+
+---
+
+## 2.6 Viết `src/serve.py`
+
+Tạo file `src/serve.py` theo khung dưới đây. File này chạy trên VM và cung cấp REST API để nhận yêu cầu suy luận.
+
+Nhiệm vụ:
+1. Khi khởi động, tải file `model.pkl` từ GCS về máy.
+2. Cung cấp endpoint `GET /health` trả về trạng thái server.
+3. Cung cấp endpoint `POST /predict` nhận 12 đặc trưng và trả về nhãn dự đoán.
+
+```python
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+# Cloud SDK: google-cloud-storage (GCP) | boto3 (AWS) | azure-storage-blob (Azure)
+from google.cloud import storage   # thay bằng SDK của provider đã chọn
+import joblib
+import os
+
+app = FastAPI()
+
+# Đọc tên bucket từ biến môi trường (được đặt trong systemd service)
+GCS_BUCKET = os.environ["GCS_BUCKET"]
+GCS_MODEL_KEY = "models/latest/model.pkl"
+MODEL_PATH = os.path.expanduser("~/models/model.pkl")
+
+
+def download_model():
+    """Tải file model.pkl từ GCS về máy khi server khởi động."""
+    # TODO 2.6.1: Tạo một storage.Client()
+    # TODO 2.6.2: Lấy bucket bằng client.bucket(GCS_BUCKET)
+    # TODO 2.6.3: Lấy blob bằng bucket.blob(GCS_MODEL_KEY)
+    # TODO 2.6.4: Tải file xuống bằng blob.download_to_filename(MODEL_PATH)
+    # TODO 2.6.5: In thông báo thành công
+    pass  # xóa dòng này khi đã viết xong
+
+
+# Gọi hàm này khi module được import (chạy khi server khởi động)
+download_model()
+model = joblib.load(MODEL_PATH)
+
+
+class PredictRequest(BaseModel):
+    features: list[float]
+
+
+@app.get("/health")
+def health():
+    """Endpoint kiểm tra sức khỏe server. GitHub Actions dùng endpoint này để xác nhận deploy thành công."""
+    # TODO 2.6.6: Trả về dict {"status": "ok"}
+    pass  # xóa dòng này khi đã viết xong
+
+
+@app.post("/predict")
+def predict(req: PredictRequest):
+    """
+    Endpoint suy luận.
+
+    Đầu vào: JSON {"features": [f1, f2, ..., f12]}
+    Đầu ra:  JSON {"prediction": <0|1|2>, "label": <"thấp"|"trung_bình"|"cao">}
+    """
+    # TODO 2.6.7: Kiểm tra len(req.features) == 12.
+    #   Nếu không, raise HTTPException(status_code=400, detail="Expected 12 features (wine quality)")
+
+    # TODO 2.6.8: Gọi model.predict([req.features]) để lấy kết quả dự đoán.
+
+    # TODO 2.6.9: Trả về dict chứa "prediction" (int) và "label" (string).
+    #   Nhãn: 0 -> "thấp", 1 -> "trung_bình", 2 -> "cao"
+    pass  # xóa dòng này khi đã viết xong
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+```
+
+Upload file `serve.py` len VM:
+
+```bash
+gcloud compute scp src/serve.py mlops-serve:~/src/serve.py \
+  --zone=us-central1-a
+```
+
+---
+
+## 2.7 Cau Hinh Systemd Service Tren VM
+
+SSH tro lai vao VM:
+
+```bash
+gcloud compute ssh mlops-serve --zone=us-central1-a
+```
+
+Tao file service de server tu dong khoi dong lai khi VM reboot:
+
+```bash
+sudo tee /etc/systemd/system/mlops-serve.service > /dev/null <<EOF
+[Unit]
+Description=MLOps Model Inference Server
+After=network.target
+
+[Service]
+User=$USER
+WorkingDirectory=/home/$USER
+Environment="GCS_BUCKET=<YOUR_BUCKET_NAME>"
+Environment="GOOGLE_APPLICATION_CREDENTIALS=/home/$USER/sa-key.json"
+ExecStart=/usr/bin/python3 /home/$USER/src/serve.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable mlops-serve
+```
+
+Thay `<YOUR_BUCKET_NAME>` bang ten bucket thuc su cua ban truoc khi chay.
+
+Chua can khoi dong service luc nay. Model chua co tren GCS cho den khi pipeline CI/CD chay lan dau tien.
+
+---
+
+## 2.8 Tao SSH Key De GitHub Actions Deploy
+
+Chay tren may tinh ca nhan (khong phai VM):
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/mlops_deploy -N "" -C "github-actions-deploy"
+```
+
+Them public key vao VM:
+
+```bash
+gcloud compute ssh mlops-serve --zone=us-central1-a \
+  --command "echo '$(cat ~/.ssh/mlops_deploy.pub)' >> ~/.ssh/authorized_keys"
+```
+
+---
+
+## 2.9 Them GitHub Secrets
+
+Vao repo GitHub: Settings > Secrets and variables > Actions > New repository secret.
+
+Them chinh xac 5 secrets sau:
+
+| Ten secret | Cach lay gia tri |
+|---|---|
+| CLOUD_CREDENTIALS | GCP: toàn bộ nội dung `sa-key.json` (JSON). AWS: `{"aws_access_key_id":"...","aws_secret_access_key":"..."}`. Azure: Connection String. |
+| CLOUD_BUCKET | Tên bucket / container (ví dụ: `my-mlops-bucket`) |
+| VM_HOST | IP cong khai cua VM (tu buoc 2.4) |
+| VM_USER | Ten user tren VM (chay `echo $USER` trong session SSH tren VM) |
+| VM_SSH_KEY | Dan toan bo noi dung `~/.ssh/mlops_deploy` (private key, bat dau bang `-----BEGIN OPENSSH PRIVATE KEY-----`) |
+
+Kiem tra: Moi secret khi dan vao phai khong co khoang trang o dau hoac cuoi.
+
+---
+
+## 2.10 Viet `tests/test_train.py`
+
+Cac test nay chay tren du lieu nho tao trong bo nho (khong can pull DVC), dam bao chay duoc trong GitHub Actions ma khong can xac thuc GCS.
+
+Tao file `tests/test_train.py` theo khung duoi day:
+
+```python
+import os
+import json
+import numpy as np
+import pandas as pd
+from src.train import train
+
+
+FEATURE_NAMES = [
+    "fixed_acidity", "volatile_acidity", "citric_acid", "residual_sugar",
+    "chlorides", "free_sulfur_dioxide", "total_sulfur_dioxide", "density",
+    "pH", "sulphates", "alcohol", "wine_type",
+]
+
+
+def _make_temp_data(tmp_path):
+    """
+    Tao dataset nho voi cung schema Wine Quality de su dung trong test.
+
+    pytest cung cap `tmp_path` la mot thu muc tam thoi, tu dong duoc xoa sau khi test ket thuc.
+    """
+    rng = np.random.default_rng(0)
+    n = 200
+    # TODO 2.10.1: Tao mang X co kich thuoc (n, len(FEATURE_NAMES)) voi gia tri ngau nhien [0, 1)
+    # TODO 2.10.2: Tao mang y co n phan tu, moi phan tu la so nguyen ngau nhien trong [0, 3)
+    # TODO 2.10.3: Tao DataFrame tu X voi cac cot la FEATURE_NAMES, them cot "target" = y
+    # TODO 2.10.4: Luu 160 dong dau vao file train.csv va 40 dong cuoi vao file eval.csv tai tmp_path
+    # TODO 2.10.5: Tra ve (train_path, eval_path)
+    pass  # xoa dong nay khi da viet xong
+
+
+def test_train_returns_float(tmp_path):
+    """Kiem tra ham train() tra ve mot so thuc trong khoang [0, 1]."""
+    train_path, eval_path = _make_temp_data(tmp_path)
+    # TODO 2.10.6: Goi ham train() voi sieu tham so nho (n_estimators=10, max_depth=3)
+    # TODO 2.10.7: assert ket qua tra ve la float va nam trong [0.0, 1.0]
+    pass  # xoa dong nay khi da viet xong
+
+
+def test_metrics_file_created(tmp_path):
+    """Kiem tra file outputs/metrics.json duoc tao sau khi huan luyen."""
+    train_path, eval_path = _make_temp_data(tmp_path)
+    train(
+        {"n_estimators": 10, "max_depth": 3},
+        data_path=train_path,
+        eval_path=eval_path,
+    )
+    # TODO 2.10.8: assert file "outputs/metrics.json" ton tai
+    # TODO 2.10.9: Doc file metrics.json va assert no chua ca "accuracy" va "f1_score"
+    pass  # xoa dong nay khi da viet xong
+
+
+def test_model_file_created(tmp_path):
+    """Kiem tra file models/model.pkl duoc tao sau khi huan luyen."""
+    train_path, eval_path = _make_temp_data(tmp_path)
+    train(
+        {"n_estimators": 10, "max_depth": 3},
+        data_path=train_path,
+        eval_path=eval_path,
+    )
+    # TODO 2.10.10: assert file "models/model.pkl" ton tai
+    pass  # xoa dong nay khi da viet xong
+```
+
+Chay thu test cuc bo truoc khi commit:
+
+```bash
+pytest tests/ -v
+```
+
+Ba test deu phai qua truoc khi tiep tuc.
+
+---
+
+## 2.11 Viet `.github/workflows/mlops.yml`
+
+Pipeline gồm bốn jobs chạy theo thứ tự: Unit Test -> Train -> Eval -> Deploy.
+
+Tao file `.github/workflows/mlops.yml` theo khung duoi day:
+
+```yaml
+name: MLOps Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'data/**.dvc'
+      - 'src/**.py'
+      - 'params.yaml'
+  workflow_dispatch:
+
+jobs:
+
+  # JOB 1: Chay unit tests tren du lieu ao (khong can GCS)
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        # TODO 2.11.1: Chay pytest tren thu muc tests/ voi co -v
+        run: # <dien lenh o day>
+
+  # JOB 2: Huan luyen mo hinh tren du lieu thuc, upload artifact len cloud storage
+  train:
+    name: Train
+    needs: test              # Chi chay khi job test qua
+    runs-on: ubuntu-latest
+    outputs:
+      accuracy: ${{ steps.read_metrics.outputs.accuracy }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Authenticate to Cloud Storage
+        # TODO 2.11.2: Ghi noi dung secret CLOUD_CREDENTIALS ra file tam
+        #   va set bien moi truong xac thuc tuong ung:
+        #   GCP: GOOGLE_APPLICATION_CREDENTIALS=/tmp/sa-key.json
+        #   AWS: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+        #   Azure: AZURE_STORAGE_CONNECTION_STRING
+        run: |
+          # <dien code o day>
+
+      - name: Pull data with DVC
+        # TODO 2.11.3: Dung lenh dvc pull de tai train_phase1.csv va eval.csv tu cloud storage
+        run: # <dien lenh o day>
+
+      - name: Train model
+        run: python src/train.py
+
+      - name: Read metrics
+        id: read_metrics
+        # TODO 2.11.4: Doc gia tri "accuracy" tu file outputs/metrics.json
+        #   va set no thanh output "accuracy" de job deploy co the doc duoc.
+        #   Goi y: su dung python -c "..." va echo "accuracy=..." >> $GITHUB_OUTPUT
+        run: |
+          # <dien code o day>
+
+      - name: Upload model to Cloud Storage
+        # TODO 2.11.5: Su dung google-cloud-storage SDK de upload
+        #   file models/model.pkl len gs://<bucket>/models/latest/model.pkl
+        run: |
+          python - <<'EOF'
+          # <dien code Python o day>
+          EOF
+
+      - name: Save metrics as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrics
+          path: outputs/metrics.json
+
+  # JOB 3: Kiem tra chat luong - chi cho phep deploy khi accuracy >= 0.70
+  eval:
+    name: Eval
+    needs: train             # Chi chay khi job train qua
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Check eval gate
+        # TODO 2.11.6: Doc gia tri accuracy tu output cua job train.
+        #   Neu accuracy < 0.70, ket thuc voi loi (SystemExit hoac exit 1).
+        #   Neu dat, in thong bao va tiep tuc.
+        run: |
+          python - <<'EOF'
+          # <dien code Python o day>
+          EOF
+
+  # JOB 4: Trien khai sau khi eval gate qua
+  deploy:
+    name: Deploy
+    needs: eval              # Chi chay khi job eval qua
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          script: |
+            # TODO 2.11.7: Restart service mlops-serve tren VM.
+            # TODO 2.11.8: Cho server san sang (sleep 5 giay) roi goi curl /health de xac nhan.
+            #   Neu health check that bai, thoat voi exit 1.
+            # <dien lenh bash o day>
+```
+
+---
+
+## 2.12 Lan Chay Pipeline Dau Tien
+
+Tao hai file con trong `src/` va `tests/` de Python co the import module:
+
+```bash
+touch src/__init__.py tests/__init__.py
+```
+
+Push tat ca len GitHub:
+
+```bash
+git add .
+git commit -m "feat: add CI/CD pipeline, tests, and serving API"
+git push origin main
+```
+
+Theo doi pipeline trong tab **Actions** tren repo GitHub.
+
+Sau khi pipeline chay thanh cong va model da duoc upload len cloud storage, khoi dong service tren VM:
+
+```bash
+gcloud compute ssh mlops-serve --zone=us-central1-a \
+  --command "sudo systemctl start mlops-serve"
+```
+
+Thu nghiem endpoint:
+
+```bash
+VM_IP=<YOUR_VM_IP>
+
+# Kiem tra suc khoe
+curl http://$VM_IP:8000/health
+
+# Du doan (12 dac trung theo thu tu trong FEATURE_NAMES)
+curl -X POST http://$VM_IP:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"features": [7.4, 0.70, 0.00, 1.9, 0.076, 11.0, 34.0, 0.9978, 3.51, 0.56, 9.4, 0]}'
+```
+
+Ket qua mong doi:
+
+```json
+{"prediction": 0, "label": "thap"}
+```
+
+---
+
+## Xu Ly Su Co
+
+**`dvc push` that bai voi loi xac thuc**
+
+Xac nhan `sa-key.json` ton tai va `credentialpath` da duoc dat dung. Kiem tra bang:
+
+```bash
+cat .dvc/config
+```
+
+Neu chua co muc `credentialpath`, chay lai:
+
+```bash
+dvc remote modify myremote credentialpath sa-key.json
+```
+
+**GitHub Actions `dvc pull` that bai**
+
+Secret `CLOUD_CREDENTIALS` phải là toàn bộ nội dung JSON (GCP) hoặc chuỗi tương đương của provider. Mở secret trong GitHub Settings và xác nhận nội dung hợp lệ.
+
+**Job Deploy thất bại dù accuracy có vẻ đủ cao**
+
+GitHub Actions outputs là kiểu chuỗi. Đảm bảo code Python trong eval gate thực hiện chuyển đổi `float()` trước khi so sánh. Kiểm tra giá trị accuracy được in trong log của job Train.
+
+**Service trên VM không khởi động được**
+
+Xem log của service:
+
+```bash
+sudo journalctl -u mlops-serve -n 50
+```
+
+Nguyên nhân phổ biến:
+- Biến môi trường `CLOUD_BUCKET` sai trong file service.
+- `sa-key.json` chưa được copy lên VM.
+- File model chưa tồn tại trên GCS (service chỉ có thể khởi động sau khi pipeline lần đầu tiên chạy thành công).
+
+---
+
+## Kết Quả Cần Đạt - Bước 2
+
+- Cả bốn GitHub Actions jobs (Unit Test, Train, Eval, Deploy) đều hoàn thành thành công (màu xanh).
+- `curl http://VM_IP:8000/health` trả về `{"status": "ok"}`.
+- `curl http://VM_IP:8000/predict` trả về kết quả dự đoán hợp lệ.
+- GCS Console hiển thị file dữ liệu dưới `dvc/` và file model dưới `models/latest/model.pkl`.
+
+Chụp màn hình tab Actions hiển thị cả bốn jobs màu xanh (cần nộp bài).
+
+---
+
+Tiếp theo: [Bước 3 - Huấn luyện liên tục](buoc-3.md)
+
+
+
+================================================
+FILE: tasks/buoc-3.md
+================================================
+# Bước 3 - Huấn Luyện Liên Tục Khi Có Dữ Liệu Mới
+
+Mục tiêu: Mô phỏng vai trò của một kỹ sư dữ liệu bổ sung thêm dữ liệu mới. Chỉ cần một lần `git push` là pipeline tự động huấn luyện lại và triển khai lại mà không cần bất kỳ thao tác thủ công nào.
+
+Thời gian ước tính: 1-2 giờ
+
+---
+
+## 3.1 Tìm Hiểu Quy Trình Trước Khi Bắt Đầu
+
+Trước khi thực hiện, hãy đọc lại workflow trigger trong `.github/workflows/mlops.yml`:
+
+```yaml
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'data/**.dvc'    # <- Pipeline được kích hoạt khi file .dvc thay đổi
+      - 'src/**.py'
+      - 'params.yaml'
+```
+
+Đây là chốt mấu chốt của Bước 3: khi bạn thay đổi nội dung file CSV và cập nhật file `.dvc` tương ứng, GitHub Actions sẽ tự động kích hoạt toàn bộ pipeline.
+
+---
+
+## 3.2 Thêm Dữ Liệu Mới
+
+Script `add_new_data.py` đã được cung cấp sẵn. Script này ghép `train_phase2.csv` (2998 mẫu mới) vào `train_phase1.csv`:
+
+```bash
+python add_new_data.py
+```
+
+Kết quả mong đợi:
+
+```
+Cập nhật dữ liệu: 2998 -> 5996 mẫu
+```
+
+Xác nhận kích thước dữ liệu mới:
+
+```bash
+wc -l data/train_phase1.csv
+# Kết quả mong đợi: 5997 (5996 dòng dữ liệu + 1 dòng tiêu đề)
+```
+
+---
+
+## 3.3 Phiên Bản Hóa Dữ Liệu Mới Và Kích Hoạt Pipeline
+
+Đây là bước quan trọng nhất. Thực hiện theo đúng thứ tự:
+
+```bash
+# 1. Thông báo cho DVC rằng file dữ liệu đã thay đổi
+dvc add data/train_phase1.csv
+
+# 2. Commit file con trỏ DVC đã cập nhật vào git
+#    Lưu ý: commit file .dvc, KHÔNG phải file CSV
+git add data/train_phase1.csv.dvc
+git commit -m "data: bổ sung 2998 mẫu dữ liệu mới (train_phase2)"
+
+# 3. Đẩy dữ liệu mới lên cloud storage trước
+#    Bước này đảm bảo CI runner có thể pull dữ liệu mới khi pipeline bắt đầu
+dvc push
+
+# 4. Đẩy git commit lên GitHub - thao tác này kích hoạt GitHub Actions
+git push origin main
+```
+
+Tại sao phải `dvc push` trước `git push`? Nếu git push được thực hiện trước, GitHub Actions sẽ bắt đầu và cố gắng `dvc pull` dữ liệu mới khi dữ liệu đó chưa có trên cloud storage, dẫn đến lỗi.
+
+---
+
+## 3.4 Theo Dõi Pipeline Phản Ứng
+
+Vào tab **Actions** trên repo GitHub. Trong vài giây sau khi push, pipeline sẽ tự động bắt đầu.
+
+Xác nhận commit message trong pipeline khớp với commit vừa tạo:
+
+```
+data: bổ sung 2998 mẫu dữ liệu mới (train_phase2)
+```
+
+Điều này chứng minh pipeline được kích hoạt bởi commit dữ liệu, không phải commit code.
+
+Theo dõi từng job:
+
+1. **Unit Test** - unit tests chạy trên code hiện tại (không thay đổi so với Bước 2).
+2. **Train** - CI runner pull tập dữ liệu mới (5996 mẫu) từ cloud storage, huấn luyện lại mô hình, upload `model.pkl` mới lên cloud storage.
+3. **Eval** - kiểm tra accuracy >= 0.70, nếu không đạt thì pipeline dừng tại đây.
+4. **Deploy** - nếu eval gate qua, service trên VM được restart với mô hình mới.
+
+---
+
+## 3.5 Xác Nhận Mô Hình Mới Đã Được Triển Khai
+
+Sau khi pipeline hoàn thành:
+
+```bash
+VM_IP=<YOUR_VM_IP>
+
+# Kiểm tra server đang chạy
+curl http://$VM_IP:8000/health
+
+# Gửi yêu cầu dự đoán
+curl -X POST http://$VM_IP:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"features": [7.4, 0.70, 0.00, 1.9, 0.076, 11.0, 34.0, 0.9978, 3.51, 0.56, 9.4, 0]}'
+```
+
+Mô hình mới huấn luyện trên 5996 mẫu sẽ được phục vụ. Không có bất kỳ thao tác thủ công nào cần thiết.
+
+---
+
+## 3.6 So Sánh Kết Quả
+
+Tải file `outputs/metrics.json` từ artifacts của hai lần chạy để so sánh:
+
+| Chỉ số | Bước 2 (2998 mẫu) | Bước 3 (5996 mẫu) |
+|---|---|---|
+| accuracy | ? | ? |
+| f1_score | ? | ? |
+
+Điền vào bảng trên dựa trên kết quả thực tế của bạn. Nếu mô hình mới có accuracy cao hơn, điều đó chứng tỏ thêm dữ liệu làm tăng hiệu quả mô hình.
+
+---
+
+## Xử Lý Sự Cố
+
+**Pipeline Bước 3 không được kích hoạt**
+
+Xác nhận bạn đã commit file `.dvc`, không phải file CSV:
+
+```bash
+git log --name-only -1
+```
+
+Kết quả mong đợi:
+
+```
+data/train_phase1.csv.dvc
+```
+
+Nếu thấy `data/train_phase1.csv`, bạn đã commit nhầm file. Thêm file CSV vào `.gitignore` và commit lại.
+
+**Lỗi `dvc push` - file quá lớn**
+
+Không có vấn đề. Các cloud provider đều hỗ trợ file có kích thước lớn trong gói miễn phí/trial. Kiểm tra lại xác thực:
+
+```bash
+export GOOGLE_APPLICATION_CREDENTIALS=sa-key.json
+dvc push
+```
+
+**Accuracy ở Bước 3 thấp hơn Bước 2**
+
+Đây là tình huống bình thường có thể xảy ra do dữ liệu mới thêm nhiều nhiễu hơn. Model vẫn được triển khai nếu accuracy vẫn >= 0.70. Nếu accuracy dưới ngưỡng, thì bước deploy sẽ bị chặn - đây là hành vi mong muốn của eval gate.
+
+---
+
+## Tóm Tắt Những Gì Bạn Đã Xây Dựng
+
+Sau khi hoàn thành cả ba bước, bạn đã xây dựng một hệ thống MLOps có khả năng hoạt động trong thực tế:
+
+```
+Bước 1 - Thực nghiệm cục bộ
+  MLflow ghi lại mọi thí nghiệm trên máy cá nhân.
+  So sánh nhiều bộ siêu tham số và chọn bộ tốt nhất.
+  Quy trình phát triển có tổ chức, có thể tái lại và kiểm chứng.
+
+Bước 2 - CI/CD tự động
+  Push code -> GitHub Actions huấn luyện trên môi trường sạch.
+  DVC quản lý phiên bản dữ liệu, đảm bảo khả năng tái tạo.
+  Eval gate: chỉ các mô hình đạt ngưỡng chất lượng mới được triển khai.
+  FastAPI trên Cloud VM phục vụ dự đoán qua REST API.
+
+Bước 3 - Huấn luyện liên tục
+  Thêm dữ liệu mới -> cập nhật DVC -> git push.
+  Toàn bộ pipeline Bước 2 chạy lại hoàn toàn tự động.
+  VM luôn phục vụ mô hình mới nhất đã qua kiểm tra chất lượng.
+```
+
+Đây là vòng phản hồi cơ bản của một hệ thống MLOps trong thực tế sản xuất: dữ liệu mới -> huấn luyện -> kiểm tra chất lượng -> triển khai tự động.
+
+---
+
+## Kết Quả Cần Đạt - Bước 3
+
+- Chụp màn hình một lần chạy GitHub Actions được kích hoạt bởi commit dữ liệu.
+  Xác nhận: commit message hiển thị trong tên của lần chạy Actions là commit dữ liệu của bạn.
+- Cả bốn jobs (Unit Test, Train, Eval, Deploy) đều hoàn thành thành công.
+- So sánh accuracy giữa Bước 2 và Bước 3 đã được điền vào bảng ở mục 3.6.
+
+---
+
+Quay lại: [Bước 2 - Pipeline CI/CD tự động](buoc-2.md)
+
+
+
+================================================
+FILE: tests/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: tests/test_train.py
+================================================
+import os
+import json
+import numpy as np
+import pandas as pd
+from src.train import train
+
+
+FEATURE_NAMES = [
+    "fixed_acidity", "volatile_acidity", "citric_acid", "residual_sugar",
+    "chlorides", "free_sulfur_dioxide", "total_sulfur_dioxide", "density",
+    "pH", "sulphates", "alcohol", "wine_type",
+]
+
+
+def _make_temp_data(tmp_path):
+    """
+    Tao dataset nho voi cung schema Wine Quality de su dung trong test.
+
+    pytest cung cap `tmp_path` la mot thu muc tam thoi, tu dong xoa sau khi test ket thuc.
+    Ham nay dung du lieu ngau nhien nen khong can ket noi GCS hay tai file CSV thuc.
+    """
+    rng = np.random.default_rng(0)
+    n = 200
+
+    # TODO 1: Tao mang X co kich thuoc (n, len(FEATURE_NAMES)) voi gia tri [0, 1)
+    # X = rng.random((n, len(FEATURE_NAMES)))
+
+    # TODO 2: Tao mang y gom n phan tu nguyen ngau nhien trong [0, 3)
+    # y = rng.integers(0, 3, size=n)
+
+    # TODO 3: Xay dung DataFrame, them cot "target"
+    # df = pd.DataFrame(X, columns=FEATURE_NAMES)
+    # df["target"] = y
+
+    # TODO 4: Luu 160 dong dau lam tap huan luyen, 40 dong cuoi lam tap danh gia
+    # train_path = str(tmp_path / "train.csv")
+    # eval_path  = str(tmp_path / "eval.csv")
+    # df.iloc[:160].to_csv(train_path, index=False)
+    # df.iloc[160:].to_csv(eval_path,  index=False)
+
+    # TODO 5: Tra ve (train_path, eval_path)
+    # return train_path, eval_path
+
+    pass  # xoa dong nay sau khi hoan thanh tat ca TODO ben tren
+
+
+def test_train_returns_float(tmp_path):
+    """Kiem tra ham train() tra ve mot so thuc nam trong [0.0, 1.0]."""
+    train_path, eval_path = _make_temp_data(tmp_path)
+
+    # TODO 6: Goi ham train() voi sieu tham so nho (n_estimators=10, max_depth=3)
+    # va cac duong dan file vua tao
+    # acc = train({"n_estimators": 10, "max_depth": 3}, ...)
+
+    # TODO 7: Kiem tra ket qua
+    # assert isinstance(acc, float)
+    # assert 0.0 <= acc <= 1.0
+
+    pass  # xoa dong nay sau khi hoan thanh tat ca TODO ben tren
+
+
+def test_metrics_file_created(tmp_path):
+    """Kiem tra file outputs/metrics.json duoc tao sau khi huan luyen."""
+    train_path, eval_path = _make_temp_data(tmp_path)
+    train(
+        {"n_estimators": 10, "max_depth": 3},
+        data_path=train_path,
+        eval_path=eval_path,
+    )
+
+    # TODO 8: Kiem tra file ton tai va noi dung dung dinh dang
+    # assert os.path.exists("outputs/metrics.json")
+    # with open("outputs/metrics.json") as f:
+    #     metrics = json.load(f)
+    # assert "accuracy" in metrics
+    # assert "f1_score" in metrics
+
+    pass  # xoa dong nay sau khi hoan thanh tat ca TODO ben tren
+
+
+def test_model_file_created(tmp_path):
+    """Kiem tra file models/model.pkl duoc tao sau khi huan luyen."""
+    train_path, eval_path = _make_temp_data(tmp_path)
+    train(
+        {"n_estimators": 10, "max_depth": 3},
+        data_path=train_path,
+        eval_path=eval_path,
+    )
+
+    # TODO 9: Kiem tra file model ton tai
+    # assert os.path.exists("models/model.pkl")
+
+    pass  # xoa dong nay sau khi hoan thanh tat ca TODO ben tren
+
+
+
+================================================
+FILE: .github/workflows/mlops.yml
+================================================
+name: MLOps Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'data/**.dvc'
+      - 'src/**.py'
+      - 'params.yaml'
+  workflow_dispatch:
+
+jobs:
+
+  # ---------------------------------------------------------------------------
+  # JOB 1 - UNIT TEST
+  # Chay unit tests tren du lieu ao (khong can ket noi cloud storage).
+  # Neu co bat ky test nao that bai, pipeline dung lai o day va khong tien hanh
+  # huan luyen hay trien khai.
+  # ---------------------------------------------------------------------------
+  test:
+    name: Unit Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests
+        # TODO 1: Viet lenh de chay pytest tren thu muc tests/ voi co -v
+        run: # <dien lenh o day>
+
+
+  # ---------------------------------------------------------------------------
+  # JOB 2 - TRAIN
+  # Xac thuc cloud storage, pull du lieu bang DVC, huan luyen mo hinh, upload artifact.
+  # Chi chay khi Job 1 (Unit Test) hoan thanh thanh cong.
+  # ---------------------------------------------------------------------------
+  train:
+    name: Train
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      accuracy: ${{ steps.read_metrics.outputs.accuracy }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Authenticate to Cloud Storage
+        # TODO 2: Ghi noi dung credentials ra file tam va set bien moi truong xac thuc.
+        # GCP:   echo '${{ secrets.CLOUD_CREDENTIALS }}' > /tmp/sa-key.json
+        #        echo "GOOGLE_APPLICATION_CREDENTIALS=/tmp/sa-key.json" >> $GITHUB_ENV
+        # AWS:   echo "AWS_ACCESS_KEY_ID=..." >> $GITHUB_ENV  (lay tu secrets)
+        #        echo "AWS_SECRET_ACCESS_KEY=..." >> $GITHUB_ENV
+        # Azure: echo "AZURE_STORAGE_CONNECTION_STRING=..." >> $GITHUB_ENV
+        run: |
+          # <dien code o day>
+
+      - name: Pull data with DVC
+        # TODO 3: Pull cac file du lieu can thiet tu cloud storage bang lenh dvc pull.
+        #         Chi pull train_phase1.csv va eval.csv (khong can train_phase2.csv).
+        run: # <dien lenh o day>
+
+      - name: Train model
+        run: python src/train.py
+
+      - name: Read metrics
+        id: read_metrics
+        # TODO 4: Doc gia tri "accuracy" tu outputs/metrics.json bang Python inline.
+        #         Set ket qua thanh output "accuracy" de job deploy co the doc.
+        #
+        # Goi y:
+        #   ACC=$(python -c "import json; d=json.load(open('outputs/metrics.json')); print(d['accuracy'])")
+        #   echo "accuracy=$ACC" >> $GITHUB_OUTPUT
+        run: |
+          # <dien code o day>
+
+      - name: Upload model to Cloud Storage
+        # TODO 5: Su dung cloud SDK de upload models/model.pkl len
+        #         <bucket>/models/latest/model.pkl.
+        #         Ten bucket lay tu secret CLOUD_BUCKET.
+        run: |
+          python - <<'EOF'
+          # <dien code Python o day>
+          EOF
+
+      - name: Save metrics as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrics
+          path: outputs/metrics.json
+
+
+  # ---------------------------------------------------------------------------
+  # JOB 3 - EVAL
+  # Kiem tra nguong chat luong (accuracy >= 0.70).
+  # Pipeline dung lai o day neu mo hinh chua dat yeu cau.
+  # Chi chay khi Job 2 (Train) hoan thanh thanh cong.
+  # ---------------------------------------------------------------------------
+  eval:
+    name: Eval
+    needs: train
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Check eval gate
+        # TODO 6: Doc accuracy tu output cua job train.
+        #         Neu accuracy < 0.70, ket thuc voi loi ro rang.
+        #         Neu dat nguong, in thong bao va tiep tuc.
+        #
+        # Goi y:
+        #   acc = float("${{ needs.train.outputs.accuracy }}")
+        #   if acc < 0.70:
+        #       raise SystemExit(f"FAILED: accuracy {acc:.4f} < 0.70. Huy deploy.")
+        #   print("PASSED: dang trien khai model.")
+        run: |
+          python - <<'EOF'
+          # <dien code Python o day>
+          EOF
+
+
+  # ---------------------------------------------------------------------------
+  # JOB 4 - DEPLOY
+  # Trien khai len VM qua SSH.
+  # Chi chay khi Job 3 (Eval) hoan thanh thanh cong.
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy
+    needs: eval
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: SSH deploy to VM
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          script: |
+            # TODO 7: Restart service mlops-serve tren VM.
+            # TODO 8: Cho server san sang roi goi curl /health de xac nhan.
+            #         Neu health check that bai sau nhieu lan thu, thoat voi exit 1.
+            #
+            # Goi y:
+            #   sudo systemctl restart mlops-serve
+            #   sleep 5
+            #   curl -sf http://localhost:8000/health && echo "Health check passed." || exit 1
+            # <dien lenh bash o day>
+
+
